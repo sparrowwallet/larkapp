@@ -1,6 +1,7 @@
 package com.sparrowwallet.larkapp;
 
 import com.beust.jcommander.JCommander;
+import com.beust.jcommander.ParameterDescription;
 import com.beust.jcommander.ParameterException;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -12,6 +13,7 @@ import org.slf4j.Logger;
 import org.slf4j.event.Level;
 
 import java.util.*;
+import java.util.stream.Collectors;
 
 public class LarkCli {
     private static final Logger log = org.slf4j.LoggerFactory.getLogger(LarkCli.class);
@@ -36,6 +38,7 @@ public class LarkCli {
         Args args = new Args();
         JCommander.Builder jCommanderBuilder = JCommander.newBuilder()
                 .addObject(args)
+                .expandAtSign(false)
                 .programName(OsType.getCurrent() == OsType.MACOS ? APP_NAME : APP_NAME.toLowerCase(Locale.ROOT));
         for(Command command : commands) {
             jCommanderBuilder.addCommand(command.getName(), command);
@@ -43,7 +46,7 @@ public class LarkCli {
         JCommander jCommander = jCommanderBuilder.build();
 
         try {
-            jCommander.parse(argv);
+            jCommander.parse(isStdinRequested(argv, commands) ? appendStdinArgs(argv) : argv);
         } catch(ParameterException e) {
             showErrorAndExit(e.getMessage());
         }
@@ -97,25 +100,6 @@ public class LarkCli {
             lark.addWalletName(walletDescriptor, args.walletName);
         }
 
-        if(args.stdin) {
-            List<String> stdinArgs = new ArrayList<>();
-            try(Scanner scanner = new Scanner(System.in)) {
-                while(scanner.hasNextLine()) {
-                    String line = scanner.nextLine().trim();
-                    if(line.isEmpty()) {
-                        break;
-                    }
-
-                    Collections.addAll(stdinArgs, line.split("\\s+"));
-                }
-            }
-            try {
-                jCommander.parse(stdinArgs.toArray(new String[0]));
-            } catch(ParameterException e) {
-                showErrorAndExit(e.getMessage());
-            }
-        }
-
         if(jCommander.getParsedCommand() == null) {
             jCommander.usage();
         } else {
@@ -129,6 +113,97 @@ public class LarkCli {
                 showErrorAndExit(e.getMessage());
             }
         }
+    }
+
+    /**
+     * Determines whether to read further arguments from stdin, considering only the options before the command, and excluding the values of those options.
+     * This is done before parsing so that all arguments are parsed together. No values are parsed here, since the passphrase option can prompt for one.
+     */
+    static boolean isStdinRequested(String[] argv, List<Command> commands) {
+        JCommander optionsCommander = JCommander.newBuilder().addObject(new Args()).build();
+        optionsCommander.createDescriptions();
+        Map<String, ParameterDescription> options = new HashMap<>();
+        for(ParameterDescription option : optionsCommander.getParameters()) {
+            for(String name : option.getParameter().names()) {
+                options.put(name, option);
+            }
+        }
+        Set<String> commandNames = commands.stream().map(Command::getName).collect(Collectors.toSet());
+
+        boolean stdin = false;
+        for(int i = 0; i < argv.length; i++) {
+            ParameterDescription option = options.get(argv[i]);
+            if(option == null) {
+                break;
+            }
+
+            String name = option.getParameterized().getName();
+            if(name.equals("help") || name.equals("version")) {
+                return false;
+            } else if(name.equals("stdin")) {
+                stdin = true;
+            } else if(option.getParameter().password()) {
+                //The value is optional, and is prompted for if followed by another option or a command
+                if(i + 1 < argv.length && !options.containsKey(argv[i + 1]) && !commandNames.contains(argv[i + 1])) {
+                    i++;
+                }
+            } else if(option.getParameterized().getType() != boolean.class) {
+                i++;
+            }
+        }
+
+        return stdin;
+    }
+
+    private static String[] appendStdinArgs(String[] argv) {
+        List<String> allArgs = new ArrayList<>(Arrays.asList(argv));
+        Scanner scanner = new Scanner(System.in);
+        while(scanner.hasNextLine()) {
+            String line = scanner.nextLine().trim();
+            if(line.isEmpty()) {
+                break;
+            }
+
+            allArgs.addAll(splitArgs(line));
+        }
+
+        return allArgs.toArray(new String[0]);
+    }
+
+    /**
+     * Splits on whitespace, treating a quote as a delimiter only where it starts an argument. Unlike POSIX shell splitting, quotes within an argument are literal,
+     * so that an unquoted hardened derivation path such as m/84'/0' is not silently changed to an unhardened one.
+     */
+    static List<String> splitArgs(String line) {
+        List<String> result = new ArrayList<>();
+        int i = 0;
+        while(i < line.length()) {
+            char c = line.charAt(i);
+            if(Character.isWhitespace(c)) {
+                i++;
+                continue;
+            }
+
+            if(c == '"' || c == '\'') {
+                int end = line.indexOf(c, i + 1);
+                if(end < 0) {
+                    throw new ParameterException("No closing quotation in stdin arguments");
+                }
+                if(end + 1 < line.length() && !Character.isWhitespace(line.charAt(end + 1))) {
+                    throw new ParameterException("Unexpected text after closing quotation in stdin arguments");
+                }
+                result.add(line.substring(i + 1, end));
+                i = end + 1;
+            } else {
+                int start = i;
+                while(i < line.length() && !Character.isWhitespace(line.charAt(i))) {
+                    i++;
+                }
+                result.add(line.substring(start, i));
+            }
+        }
+
+        return result;
     }
 
     private static OutputDescriptor getWalletDescriptor(Args args) {
